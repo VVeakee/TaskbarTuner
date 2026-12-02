@@ -134,6 +134,8 @@ static std::wstring g_wallPath;
 static bool         g_mfUp = false;
 static bool         g_wallCheckPending = false;   // 正在等"是否真的播起来"
 static HRESULT      g_wallLastHr = S_OK;          // 最近一次启动失败的原因
+static DWORD        g_wallRestartMs = 0;          // 上次"出错重启"的时间（限速用）
+static int          g_wallRestartN = 0;           // 连续重启次数
 
 // ---- HEVC → H.264 转码缓存 ----
 static HANDLE       g_tcThread = nullptr;
@@ -482,7 +484,7 @@ static LRESULT CALLBACK WallWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 static void StopWallpaper()
 {
     g_wallCheckPending = false;
-    if (g_hwnd) KillTimer(g_hwnd, 1);
+    if (g_hwnd) { KillTimer(g_hwnd, 1); KillTimer(g_hwnd, 2); }
 
     for (int i = 0; i < g_wallN; ++i) {
         if (g_wall[i].player) {
@@ -537,6 +539,46 @@ static BOOL CALLBACK MonCreateProc(HMONITOR hm, HDC, LPRECT, LPARAM lp)
     g_wall[g_wallN].mon  = r;
     ++g_wallN;
     return TRUE;
+}
+
+struct MonList { RECT r[8]; int n; };
+
+static BOOL CALLBACK MonListProc(HMONITOR hm, HDC, LPRECT, LPARAM lp)
+{
+    MonList* ml = reinterpret_cast<MonList*>(lp);
+    if (ml->n >= 8) return FALSE;
+
+    MONITORINFO mi = { sizeof(MONITORINFO) };
+    if (!GetMonitorInfoW(hm, &mi)) return TRUE;
+    ml->r[ml->n++] = mi.rcMonitor;
+    return TRUE;
+}
+
+// 分辨率 / 刷新率变了（全屏独占程序进出、切显示模式都会触发）：屏数没变时
+// 只把覆盖窗挪到新矩形再重算裁切，**不重开播放器**。
+// 重开会把视频打回第 0 帧，用户看到的就是"一进出全屏，壁纸就从头开始"。
+static bool RelayoutOverlays()
+{
+    if (g_wallN <= 0 || !g_wallHost || !IsWindow(g_wallHost)) return false;
+
+    MonList ml = {};
+    EnumDisplayMonitors(nullptr, nullptr, MonListProc, reinterpret_cast<LPARAM>(&ml));
+    if (ml.n != g_wallN) return false;          // 加/减了屏幕，交给完整重建
+
+    POINT origin = { 0, 0 };
+    ClientToScreen(g_wallHost, &origin);
+
+    for (int i = 0; i < g_wallN; ++i) {
+        if (!g_wall[i].hwnd || !IsWindow(g_wall[i].hwnd)) return false;
+        const RECT& r = ml.r[i];
+        g_wall[i].mon = r;
+        SetWindowPos(g_wall[i].hwnd, nullptr,
+                     r.left - origin.x, r.top - origin.y,
+                     r.right - r.left, r.bottom - r.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        ApplyCrop(g_wall[i]);
+    }
+    return true;
 }
 
 // 返回成功挂上播放器的屏幕数量
@@ -635,7 +677,56 @@ static int StartWallpaper(const std::wstring& path)
 
     g_wallCheckPending = true;
     SetTimer(g_hwnd, 1, 4000, nullptr);
+    SetTimer(g_hwnd, 2, 2000, nullptr);         // 保活巡检：谁停了就把谁拉起来
     return ok;
+}
+
+// 「有全屏程序在跑也不许停」的兜底。
+// 正常情况播放器不会自己停；但全屏独占会让 DWM 暂停合成，mfplay 在设备丢失、
+// 解码卡住、事件丢失时会把状态丢到 PAUSED/STOPPED 且不再自己回来，之后就一直是
+// 一张静止的帧。这里每 2 秒巡一遍：状态不对就 Play()，真报错了才整套重启（限速）。
+// 逐屏独立，所以主屏被全屏程序占着不影响副屏，反之亦然。
+static void WallpaperKeepPlaying()
+{
+    if (g_wallN <= 0) return;
+
+    bool anyErr = false;
+    for (int i = 0; i < g_wallN; ++i) {
+        WallItem& it = g_wall[i];
+        if (!it.player) continue;
+        if (FAILED(it.err)) { anyErr = true; continue; }
+
+        MFP_MEDIAPLAYER_STATE st = MFP_MEDIAPLAYER_STATE_EMPTY;
+        if (FAILED(it.player->GetState(&st))) continue;
+        if (st == MFP_MEDIAPLAYER_STATE_PLAYING) continue;
+        if (st != MFP_MEDIAPLAYER_STATE_PAUSED &&
+            st != MFP_MEDIAPLAYER_STATE_STOPPED) continue;   // 还在打开中，别打断
+
+        if (st == MFP_MEDIAPLAYER_STATE_STOPPED) {
+            PROPVARIANT pv = {};
+            pv.vt = VT_I8;                  // 100ns，0 = 从头
+            pv.hVal.QuadPart = 0;
+            it.player->SetPosition(MFP_POSITIONTYPE_100NS, &pv);
+        }
+        it.player->Play();
+        Log("wallpaper: screen %d was %s -> resumed", i,
+            st == MFP_MEDIAPLAYER_STATE_PAUSED ? "paused" : "stopped");
+    }
+
+    if (!anyErr) return;
+
+    DWORD now = GetTickCount();
+    DWORD wait = (g_wallRestartN >= 3) ? 600000u : 60000u;   // 连错三次就冷却 10 分钟
+    if (now - g_wallRestartMs < wait) return;
+    if (g_wallRestartN >= 3) {
+        Log("wallpaper: too many restarts, cooling down");
+        g_wallRestartN = 0;
+    }
+
+    g_wallRestartMs = now;
+    ++g_wallRestartN;
+    Log("wallpaper: media error -> restart #%d", g_wallRestartN);
+    if (!g_wallPath.empty()) StartWallpaper(g_wallPath);
 }
 
 static bool WallpaperAlive()
@@ -1718,6 +1809,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         if (allReady) {
             g_wallCheckPending = false;
+            g_wallRestartN = 0;             // 播起来了就重置重启计数
             KillTimer(hwnd, 1);
         }
         return 0;
@@ -1755,6 +1847,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 
     case WM_TIMER: {
+        if (wParam == 2) {
+            WallpaperKeepPlaying();
+            return 0;
+        }
         if (wParam == 1 && g_wallCheckPending) {
             KillTimer(hwnd, 1);
             g_wallCheckPending = false;
@@ -1784,11 +1880,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 
     case WM_DISPLAYCHANGE: {
-        // 插拔显示器 / 改分辨率后，任务栏和 WorkerW 都会重建，全套重来
-        Log("msg: displaychange -> rebuild wallpaper");
+        // 插拔显示器 / 改分辨率 / 全屏独占程序切显示模式都会走到这里。
         ApplyAppearance();
-        if (!g_wallPath.empty())
-            StartWallpaper(g_wallPath);
+        if (g_wallPath.empty() || g_wallN == 0) return 0;
+
+        // 屏数没变：只挪窗口，播放器不动 —— 否则视频会跳回第 0 帧
+        if (RelayoutOverlays()) {
+            Log("msg: displaychange -> relayout only (playback untouched)");
+            return 0;
+        }
+        Log("msg: displaychange -> rebuild wallpaper");
+        StartWallpaper(g_wallPath);
         return 0;
     }
 

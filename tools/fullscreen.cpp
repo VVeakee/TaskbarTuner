@@ -1,6 +1,6 @@
-// 造一个覆盖主屏的无边框全屏窗口，停留 N 毫秒后关闭。
-// 用来验证"全屏程序进出是否会把任务栏透明冲掉"。
-// 用法: fullscreen.exe [毫秒=2500]
+// 造一个覆盖指定屏幕的无边框全屏窗口，停留 N 毫秒后关闭。
+// 用来验证"全屏程序进出是否会把任务栏透明/动态壁纸冲掉"。
+// 用法: fullscreen.exe [毫秒=2500] [屏幕序号=0]
 #include <windows.h>
 #include <stdio.h>
 
@@ -12,9 +12,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 
+struct MonPick { int want; int idx; HMONITOR hit; };
+
+static BOOL CALLBACK PickMonProc(HMONITOR hm, HDC, LPRECT, LPARAM lp)
+{
+    MonPick* p = reinterpret_cast<MonPick*>(lp);
+    if (p->idx++ == p->want) { p->hit = hm; return FALSE; }
+    return TRUE;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
-    int ms = (argc > 1) ? _wtoi(argv[1]) : 2500;
+    int ms  = (argc > 1) ? _wtoi(argv[1]) : 2500;
+    int mon = (argc > 2) ? _wtoi(argv[2]) : 0;
     if (ms < 500) ms = 500;
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
@@ -26,9 +36,12 @@ int wmain(int argc, wchar_t** argv)
     wc.lpszClassName = L"FsProbeWnd";
     RegisterClassExW(&wc);
 
-    HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MonPick pick = { mon, 0, nullptr };
+    EnumDisplayMonitors(nullptr, nullptr, PickMonProc, reinterpret_cast<LPARAM>(&pick));
+    HMONITOR hm = pick.hit ? pick.hit : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+
     MONITORINFO mi = { sizeof(mi) };
-    GetMonitorInfoW(mon, &mi);
+    GetMonitorInfoW(hm, &mi);
 
     HWND h = CreateWindowExW(WS_EX_TOPMOST, L"FsProbeWnd", L"fullscreen-probe",
                              WS_POPUP | WS_VISIBLE,
@@ -40,7 +53,10 @@ int wmain(int argc, wchar_t** argv)
 
     ShowWindow(h, SW_SHOW);
     SetForegroundWindow(h);
-    printf("fullscreen up for %d ms\n", ms);
+    printf("fullscreen up on %ld,%ld %ldx%ld for %d ms\n",
+           mi.rcMonitor.left, mi.rcMonitor.top,
+           mi.rcMonitor.right - mi.rcMonitor.left,
+           mi.rcMonitor.bottom - mi.rcMonitor.top, ms);
 
     DWORD t0 = GetTickCount();
     MSG msg;
