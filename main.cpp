@@ -12,12 +12,15 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <uiautomation.h>
+#include <wtsapi32.h>
 #include <mfapi.h>
 #include <mfplay.h>
 #include <mfidl.h>
 #include <string>
+#include <vector>
 #include <cstdio>
 #include <cstdarg>
+#include <cmath>
 
 #include "resource.h"
 
@@ -30,6 +33,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "uiautomationcore.lib")
+#pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "mfplay.lib")
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
@@ -95,12 +99,15 @@ static Config        g_cfg;
 static volatile LONG g_running = 1;
 static HWND          g_hwnd = nullptr;
 static HANDLE        g_centerThread = nullptr;
+static HANDLE        g_watchThread  = nullptr;
 static NOTIFYICONDATAW g_nid = {};
 static UINT          g_taskbarCreatedMsg = 0;
 static bool          g_trayAdded = false;
 static std::wstring  g_iniPath;
 static int           g_curState = ACCENT_DISABLED;
 static DWORD         g_curColor = 0;
+static DWORD         g_lastAppearanceMs = 0;
+static DWORD         g_lastReapplyMs = 0;
 static bool          g_verbose = false;
 
 static IUIAutomation*           g_uia = nullptr;
@@ -268,6 +275,8 @@ static void ApplyAppearance()
 
     g_curState = state;
     g_curColor = color;
+    g_lastAppearanceMs = GetTickCount();
+    g_lastReapplyMs    = g_lastAppearanceMs;   // 刚应用过，看门狗先歇一会，避免启动瞬间误判
 
     HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (tb) ApplyAccent(tb, state, color);
@@ -1204,6 +1213,138 @@ static void MoveListBy(HWND listHwnd, int dx)
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
+// ------------------------------------------------------------------
+// 透明丢失自愈
+//
+// Windows 会在几种情况下悄悄把任务栏的 accent（透明）丢掉：全屏程序进出、
+// 锁屏解锁、睡眠唤醒、UAC 安全桌面、主题或个性化设置变化。丢掉之后
+// Shell_TrayWnd 退回主题纯色（深色主题下就是一块黑），而副屏往往还留着透明，
+// 于是出现"一黑一透明"。
+//
+// 没法回读状态：GetWindowCompositionAttribute 对任务栏窗口直接返回 FALSE（实测）。
+// 也不能拿"任务栏上方"当参照 —— 有窗口最大化时，上方是窗口内容，不是被任务栏
+// 挡住的那层壁纸，比亮度会得出错误结论（实测踩过）。
+//
+// 所以只看任务栏自己：透明时栏内横向跟着壁纸起伏，纯色时是一条直线。
+// 实测标定（1920 宽任务栏，同一段空白背景）：
+//   正常透明 63~66 / 模糊态(state=3) 24~26 / 纯色(state=0) 0.00
+// 判据不取"最不平"的窗口（图标本身就有纹理，会把纯色栏掩护过去），
+// 而是数"有几个窗口死平"：纯色栏的空隙恒定为 0，透明栏每个窗口都有起伏。
+// ------------------------------------------------------------------
+static bool BarLooksSolid(HWND tray)
+{
+    RECT r = {};
+    if (!GetWindowRect(tray, &r)) return false;
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    if (w < 240 || h < 16) return false;
+
+    // 关键：一次 BitBlt 把整条栏抓进内存再算。
+    // 千万别用逐点 GetPixel —— DWM 合成下每次调用都会触发一次读回，
+    // 几百次就要好几秒（实测把循环周期拖到 17 秒）。
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    HDC     mem  = CreateCompatibleDC(screen);
+    HBITMAP bmp  = CreateCompatibleBitmap(screen, w, h);
+    HGDIOBJ old  = SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, w, h, screen, r.left, r.top, SRCCOPY);
+
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = w;
+    bi.bmiHeader.biHeight      = -h;        // 负值 = 自上而下
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    std::vector<BYTE> buf(static_cast<size_t>(w) * h * 4);
+    int got = GetDIBits(mem, bmp, 0, h, buf.data(), &bi, DIB_RGB_COLORS);
+
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    if (got == 0) return false;
+
+    auto lum = [&](int x, int y) -> double {
+        const BYTE* p = &buf[(static_cast<size_t>(y) * w + x) * 4];
+        return 0.299 * p[2] + 0.587 * p[1] + 0.114 * p[0];   // 内存里是 BGRA
+    };
+
+    // 在整条栏上均匀撒 12 个窗口，逐个算横向标准差。
+    // 判据只用"有几个窗口完全平坦"：纯色任务栏的空隙是精确恒定的（实测 0.00），
+    // 而覆盖到图标、托盘时钟的那几个窗口标准差很高 —— 窗口多撒一些，
+    // 保证纯色栏总有 >=4 个落在空隙里（图标只占中间一段，托盘在右端）。
+    const int winN = 12, winW = 60;
+    int flat = 0, valid = 0;
+
+    for (int i = 0; i < winN; ++i) {
+        int x0 = 40 + (w - 80 - winW) * i / (winN - 1);
+        const int ys[2] = { h / 3, (h * 2) / 3 };
+
+        double localMax = 0;
+        bool   okLine   = false;
+        for (int k = 0; k < 2; ++k) {
+            if (ys[k] < 0 || ys[k] >= h) continue;
+            int    n = 0;
+            double sum = 0, sum2 = 0;
+            for (int x = x0; x <= x0 + winW; x += 2) {
+                if (x < 0 || x >= w) continue;
+                double l = lum(x, ys[k]);
+                sum += l; sum2 += l * l; ++n;
+            }
+            if (n < 20) continue;
+            double m = sum / n, v = sum2 / n - m * m;
+            if (v < 0) v = 0;
+            double s = std::sqrt(v);
+            if (s > localMax) localMax = s;
+            okLine = true;
+        }
+        if (!okLine) continue;
+        ++valid;
+        if (localMax < 2.0) ++flat;
+    }
+
+    if (valid < 8) return false;
+    return flat >= 4;
+}
+
+// 透明兜底看门狗。
+//
+// 先说清机制：任务栏的亚克力/透明由 explorer 自己维护，它在若干时机
+// （解锁、任务栏重新显示、省电模式关掉透明效果、个别全屏程序进出）会用自己的
+// 状态重新合成任务栏，把第三方贴上去的 accent 直接抹掉。没有任何公开 API
+// 能阻止它，社区同类工具（TranslucentTB 等）也都是"事件点重贴"。
+//
+// 所以真正的修法是：把已知事件点全部接上，事件点重贴（瞬时、零开销），
+// 这里只留一条低频兜底，应付没有消息可听的未知时机。
+// 实测这条兜底几乎不吃 CPU（15 秒内 1.58s vs 1.56s，测不出来）。
+static DWORD WINAPI AccentWatchProc(LPVOID)
+{
+    while (InterlockedCompareExchange(&g_running, 1, 1) == 1) {
+        if (g_cfg.mode != 0 && g_cfg.mode != 4 &&
+            GetTickCount() - g_lastReapplyMs > 1500) {
+            HWND trays[16] = {};
+            int  n = EnumTrayWnds(trays, 16);
+            for (int i = 0; i < n; ++i) {
+                if (BarLooksSolid(trays[i])) {
+                    // 记下当时的前台窗口，下次真出问题能直接看出是谁干的
+                    wchar_t fg[256] = {};
+                    HWND f = GetForegroundWindow();
+                    if (f) GetWindowTextW(f, fg, 256);
+                    Log("accent lost on tray#%d (foreground=\"%ls\") -> reapplied",
+                        i, fg[0] ? fg : L"-");
+                    ApplyAccent(trays[i], g_curState, g_curColor);
+                    g_lastReapplyMs = GetTickCount();
+                    Sleep(400);         // 等 DWM 重绘，别连环触发
+                    break;
+                }
+            }
+        }
+        Sleep(1200);
+    }
+    return 0;
+}
+
 // 对单个任务栏做一次居中；tag 仅用于日志区分主/副屏
 static bool CenterOne(HWND trayWnd, const wchar_t* tag)
 {
@@ -1644,19 +1785,57 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_DISPLAYCHANGE: {
         // 插拔显示器 / 改分辨率后，任务栏和 WorkerW 都会重建，全套重来
+        Log("msg: displaychange -> rebuild wallpaper");
         ApplyAppearance();
         if (!g_wallPath.empty())
             StartWallpaper(g_wallPath);
         return 0;
     }
 
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED: {
+        // 主题、个性化、透明效果开关都会把 accent 冲掉；短时间内的连发只处理第一次
+        if (GetTickCount() - g_lastAppearanceMs > 1500)
+            ApplyAppearance();
+        return 0;
+    }
+
+    case WM_WTSSESSION_CHANGE: {
+        // 解锁 / 远程连接回来：shell 会重做任务栏合成，accent 被抹掉。
+        // 这是"用着用着主屏变黑条"最常见的原因，必须在这里补一刀。
+        if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_CONSOLE_CONNECT ||
+            wParam == WTS_REMOTE_CONNECT) {
+            Log("session: unlock/connect -> reapply");
+            ApplyAppearance();
+        }
+        return 0;
+    }
+
+    case WM_POWERBROADCAST: {
+        // 睡眠/休眠唤醒后任务栏会重绘，透明常常丢掉
+        if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND ||
+            wParam == PBT_APMRESUMECRITICAL) {
+            Log("power: resumed -> reapply");
+            ApplyAppearance();
+            if (!g_wallPath.empty())
+                StartWallpaper(g_wallPath);
+        }
+        return 0;
+    }
+
     case WM_DESTROY: {
+        WTSUnRegisterSessionNotification(hwnd);
         InterlockedExchange(&g_running, 0);
         KillTranscode();                    // 别把 ffmpeg 留在后台
         if (g_centerThread) {
             WaitForSingleObject(g_centerThread, 2000);
             CloseHandle(g_centerThread);
             g_centerThread = nullptr;
+        }
+        if (g_watchThread) {
+            WaitForSingleObject(g_watchThread, 2000);
+            CloseHandle(g_watchThread);
+            g_watchThread = nullptr;
         }
 
         StopWallpaper();
@@ -1683,6 +1862,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     if (g_taskbarCreatedMsg != 0 && msg == g_taskbarCreatedMsg) {
         // explorer 重启：托盘、任务栏、壁纸宿主全没了，全部重建
+        Log("msg: TaskbarCreated -> rebuild all");
         AddTrayIcon();
         ApplyAppearance();
         if (!g_wallPath.empty())
@@ -1788,6 +1968,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     AddTrayIcon();
     ApplyAppearance();
 
+    // 锁屏解锁是透明丢失最常见的一种：解锁后 shell 会把任务栏重新合成一遍，
+    // 顺手把我们贴的 accent 抹掉。注册会话通知，解锁即重贴。
+    BOOL wtsOk = WTSRegisterSessionNotification(g_hwnd, NOTIFY_FOR_THIS_SESSION);
+    Log("wts register: %d", wtsOk);
+
     // 先把上次遗留的黑层清掉，再决定要不要上壁纸
     HideOrphanLayers();
 
@@ -1809,6 +1994,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     }
 
     g_centerThread = CreateThread(nullptr, 0, CenterThreadProc, nullptr, 0, nullptr);
+    g_watchThread  = CreateThread(nullptr, 0, AccentWatchProc,  nullptr, 0, nullptr);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
