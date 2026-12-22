@@ -124,6 +124,9 @@ struct WallItem {
     LONG             vh     = 0;         // 视频原始高
     bool             ready  = false;     // 是否已收到就绪事件
     HRESULT          err    = S_OK;      // 该屏播放器的错误码
+    LONGLONG         posNs  = -1;        // 上次采样到的播放位置（100ns）
+    DWORD            posTick = 0;        // 位置开始不动的时间
+    int              stuckN  = 0;        // 卡帧后已踢醒几次
 };
 
 static WallItem     g_wall[8];
@@ -136,6 +139,11 @@ static bool         g_wallCheckPending = false;   // 正在等"是否真的播�
 static HRESULT      g_wallLastHr = S_OK;          // 最近一次启动失败的原因
 static DWORD        g_wallRestartMs = 0;          // 上次"出错重启"的时间（限速用）
 static int          g_wallRestartN = 0;           // 连续重启次数
+static bool         g_wallRetryable = false;      // 最近一次失败是"环境未就绪"，可重试
+static DWORD        g_wallRetryMs = 0;            // 上次重试启动的时间
+static int          g_wallRetryN = 0;             // 连续重试次数（退避用）
+static DWORD        g_watchQuietUntil = 0;        // 唤醒/显示切换后的看门狗静默截止
+static DWORD        g_uiQuietUntil = 0;           // 唤醒后的居中线程静默截止
 
 // ---- HEVC → H.264 转码缓存 ----
 static HANDLE       g_tcThread = nullptr;
@@ -484,7 +492,8 @@ static LRESULT CALLBACK WallWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 static void StopWallpaper()
 {
     g_wallCheckPending = false;
-    if (g_hwnd) { KillTimer(g_hwnd, 1); KillTimer(g_hwnd, 2); }
+    // 只停"启动检查"定时器。巡检(timer 2)保留：失败之后还要靠它退避重试
+    if (g_hwnd) KillTimer(g_hwnd, 1);
 
     for (int i = 0; i < g_wallN; ++i) {
         if (g_wall[i].player) {
@@ -497,6 +506,11 @@ static void StopWallpaper()
             DestroyWindow(g_wall[i].hwnd);
             g_wall[i].hwnd = nullptr;
         }
+        g_wall[i].ready  = false;
+        g_wall[i].err    = S_OK;
+        g_wall[i].posNs  = -1;
+        g_wall[i].posTick = 0;
+        g_wall[i].stuckN = 0;
     }
     g_wallN = 0;
 
@@ -586,6 +600,9 @@ static int StartWallpaper(const std::wstring& path)
 {
     StopWallpaper();
     g_wallLastHr = S_OK;
+    g_wallRetryable = false;            // 除非下面的失败点重新标成"环境未就绪"
+    // 先把巡检挂上：哪怕这次失败（开机早期宿主/播放器没就绪），下一轮还能重试
+    if (g_hwnd) SetTimer(g_hwnd, 2, 2000, nullptr);
     if (path.empty()) return 0;
 
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -618,6 +635,7 @@ static int StartWallpaper(const std::wstring& path)
     g_wallHost = FindWallpaperHost();
     if (!g_wallHost) {
         g_wallLastHr = E_FAIL;
+        g_wallRetryable = true;         // 桌面壳还没就绪，等巡检重试
         Log("wallpaper: no host window");
         return 0;
     }
@@ -627,7 +645,10 @@ static int StartWallpaper(const std::wstring& path)
 
     MonCtx ctx = { hostOrigin };
     EnumDisplayMonitors(nullptr, nullptr, MonCreateProc, reinterpret_cast<LPARAM>(&ctx));
-    if (g_wallN == 0) return 0;
+    if (g_wallN == 0) {
+        g_wallRetryable = true;
+        return 0;
+    }
 
     // 兜底自检：宿主或覆盖窗口不可见就等于没放壁纸，强制显形
     {
@@ -671,6 +692,7 @@ static int StartWallpaper(const std::wstring& path)
     // mfplay 打开失败是异步抛事件的，起个超时检查，别让坏文件"假装成功"
     if (ok == 0) {
         // 一块屏都没挂上：把刚建好的覆盖窗口销毁，否则桌面会留黑块
+        g_wallRetryable = true;         // 播放器暂时创建不出来（设备/解码器未恢复），可重试
         StopWallpaper();
         return 0;
     }
@@ -688,7 +710,22 @@ static int StartWallpaper(const std::wstring& path)
 // 逐屏独立，所以主屏被全屏程序占着不影响副屏，反之亦然。
 static void WallpaperKeepPlaying()
 {
-    if (g_wallN <= 0) return;
+    DWORD now = GetTickCount();
+
+    // 没有播放器：启动时环境还没就绪（explorer/GPU 没醒透），退避重试直到成功。
+    // 这条兜住"休眠恢复≈冷启动"时，开机瞬间 StartWallpaper 失败后再没人拉起的空档。
+    if (g_wallN <= 0) {
+        if (g_wallPath.empty() || !g_wallRetryable) return;
+        if (InterlockedCompareExchange(&g_tcBusy, 1, 1) == 1) return;
+        DWORD wait = 4000u << (g_wallRetryN < 4 ? g_wallRetryN : 4);   // 4/8/16/32/60s
+        if (wait > 60000u) wait = 60000u;
+        if (g_wallRetryMs != 0 && now - g_wallRetryMs < wait) return;
+        g_wallRetryMs = now;
+        ++g_wallRetryN;
+        Log("wallpaper: no player, retry #%d (next gap %u ms)", g_wallRetryN, wait);
+        StartWallpaper(g_wallPath);
+        return;
+    }
 
     bool anyErr = false;
     for (int i = 0; i < g_wallN; ++i) {
@@ -698,7 +735,40 @@ static void WallpaperKeepPlaying()
 
         MFP_MEDIAPLAYER_STATE st = MFP_MEDIAPLAYER_STATE_EMPTY;
         if (FAILED(it.player->GetState(&st))) continue;
-        if (st == MFP_MEDIAPLAYER_STATE_PLAYING) continue;
+        if (st == MFP_MEDIAPLAYER_STATE_PLAYING) {
+            // 假播放：状态是 PLAYING，但时间轴不再推进 —— 唤醒 / 设备丢失后解码停住
+            // 而状态没变，画面就永远定格在那一帧。用播放位置是否推进来识破。
+            if (!it.ready) continue;
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            LONGLONG pos = -1;
+            if (SUCCEEDED(it.player->GetPosition(MFP_POSITIONTYPE_100NS, &pv)) && pv.vt == VT_I8)
+                pos = pv.hVal.QuadPart;
+            PropVariantClear(&pv);
+
+            if (pos < 0 || pos != it.posNs) {    // 位置在走（或取不到位置），视为正常
+                it.posNs   = pos;
+                it.posTick = (pos >= 0) ? now : 0;
+                it.stuckN  = 0;
+                continue;
+            }
+            if (it.posTick == 0) { it.posTick = now; continue; }
+            if (now - it.posTick < 5000) continue;
+
+            if (it.stuckN == 0) {
+                it.stuckN  = 1;
+                it.posTick = now;
+                it.player->Play();               // 先轻推一下
+                Log("wallpaper: screen %d position frozen at %.1fs -> kick",
+                    i, static_cast<double>(pos) / 10000000.0);
+            } else {
+                it.posTick = now;
+                Log("wallpaper: screen %d still frozen at %.1fs -> restart",
+                    i, static_cast<double>(pos) / 10000000.0);
+                anyErr = true;                   // 走下面限速重启
+            }
+            continue;
+        }
         if (st != MFP_MEDIAPLAYER_STATE_PAUSED &&
             st != MFP_MEDIAPLAYER_STATE_STOPPED) continue;   // 还在打开中，别打断
 
@@ -709,13 +779,15 @@ static void WallpaperKeepPlaying()
             it.player->SetPosition(MFP_POSITIONTYPE_100NS, &pv);
         }
         it.player->Play();
+        it.posNs   = -1;                    // 重新起播，位置重新采样
+        it.posTick = 0;
+        it.stuckN  = 0;
         Log("wallpaper: screen %d was %s -> resumed", i,
             st == MFP_MEDIAPLAYER_STATE_PAUSED ? "paused" : "stopped");
     }
 
     if (!anyErr) return;
 
-    DWORD now = GetTickCount();
     DWORD wait = (g_wallRestartN >= 3) ? 600000u : 60000u;   // 连错三次就冷却 10 分钟
     if (now - g_wallRestartMs < wait) return;
     if (g_wallRestartN >= 3) {
@@ -727,6 +799,53 @@ static void WallpaperKeepPlaying()
     ++g_wallRestartN;
     Log("wallpaper: media error -> restart #%d", g_wallRestartN);
     if (!g_wallPath.empty()) StartWallpaper(g_wallPath);
+}
+
+// 唤醒/显示变更后的壁纸自检：只修真正坏掉的部分，能不动播放器就不动。
+// 唤醒瞬间 GPU / 宿主可能还没恢复，无条件 Stop+Start 会把本来好好的播放器打死，
+// 甚至卡在 Shutdown 里；所以这里先看窗口和宿主还在不在，其余交给巡检。
+static void WallpaperHealthCheck(const char* why)
+{
+    if (g_wallPath.empty()) return;
+    if (InterlockedCompareExchange(&g_tcBusy, 1, 1) == 1) {
+        Log("%s: transcode busy, skip health check", why);
+        return;
+    }
+
+    if (g_wallN <= 0 || !g_wallHost || !IsWindow(g_wallHost)) {
+        Log("%s: no live player/host (n=%d) -> start", why, g_wallN);
+        g_wallRetryN = 0; g_wallRetryMs = 0;
+        StartWallpaper(g_wallPath);
+        return;
+    }
+
+    bool dead = false;
+    for (int i = 0; i < g_wallN; ++i) {
+        if (!g_wall[i].hwnd || !IsWindow(g_wall[i].hwnd) || !g_wall[i].player) {
+            dead = true;
+            break;
+        }
+    }
+    if (dead) {
+        Log("%s: overlay window/player lost -> rebuild", why);
+        g_wallRetryN = 0; g_wallRetryMs = 0;
+        StartWallpaper(g_wallPath);
+        return;
+    }
+
+    bool fixedVis = false;
+    if (!IsWindowVisible(g_wallHost)) {
+        EnsureHostVisible(g_wallHost);
+        fixedVis = true;
+    }
+    for (int i = 0; i < g_wallN; ++i) {
+        if (!IsWindowVisible(g_wall[i].hwnd)) {
+            ShowWindow(g_wall[i].hwnd, SW_SHOWNOACTIVATE);
+            fixedVis = true;
+        }
+    }
+    Log("%s: players alive n=%d host_vis=%d (fixed vis=%d)",
+        why, g_wallN, IsWindowVisible(g_wallHost), fixedVis ? 1 : 0);
 }
 
 static bool WallpaperAlive()
@@ -1412,6 +1531,8 @@ static bool BarLooksSolid(HWND tray)
 static DWORD WINAPI AccentWatchProc(LPVOID)
 {
     while (InterlockedCompareExchange(&g_running, 1, 1) == 1) {
+        // 唤醒/显示切换/解锁后的几秒里 DWM 还没恢复，抓屏可能是黑帧，判了也是误判
+        if (GetTickCount() < g_watchQuietUntil) { Sleep(300); continue; }
         if (g_cfg.mode != 0 && g_cfg.mode != 4 &&
             GetTickCount() - g_lastReapplyMs > 1500) {
             HWND trays[16] = {};
@@ -1606,6 +1727,8 @@ static DWORD WINAPI CenterThreadProc(LPVOID)
     bool wasCentered = true;
     bool dumped = false;
     while (InterlockedCompareExchange(&g_running, 1, 1) == 1) {
+        // 唤醒后先让 explorer 缓一缓：UIA 跨进程调用在它忙的时候会卡很久
+        if (GetTickCount() < g_uiQuietUntil) { Sleep(150); continue; }
         if (g_cfg.center) {
             if (!dumped) {
                 // 先归位，观察未被裁剪时的真实图标分布
@@ -1810,6 +1933,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (allReady) {
             g_wallCheckPending = false;
             g_wallRestartN = 0;             // 播起来了就重置重启计数
+            g_wallRetryN = 0;
+            g_wallRetryMs = 0;
             KillTimer(hwnd, 1);
         }
         return 0;
@@ -1851,6 +1976,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             WallpaperKeepPlaying();
             return 0;
         }
+        if (wParam == 3) {               // 显示变更：延迟合并后处理
+            KillTimer(hwnd, 3);
+            ApplyAppearance();
+            g_watchQuietUntil = GetTickCount() + 4000;
+            if (g_wallPath.empty()) return 0;
+            // 屏数没变：只挪窗口，播放器不动 —— 否则视频会跳回第 0 帧
+            if (g_wallN > 0 && RelayoutOverlays()) {
+                Log("displaychange: relayout only (playback untouched)");
+                return 0;
+            }
+            Log("displaychange: rebuild wallpaper (n=%d)", g_wallN);
+            g_wallRetryN = 0; g_wallRetryMs = 0;
+            StartWallpaper(g_wallPath);
+            return 0;
+        }
+        if (wParam == 4) {               // 电源恢复：延迟合并后处理
+            KillTimer(hwnd, 4);
+            ApplyAppearance();
+            DWORD now = GetTickCount();
+            g_watchQuietUntil = now + 5000;
+            g_uiQuietUntil    = now + 4000;
+            Log("resume: settled -> appearance + wallpaper health check");
+            WallpaperHealthCheck("resume");
+            return 0;
+        }
         if (wParam == 1 && g_wallCheckPending) {
             KillTimer(hwnd, 1);
             g_wallCheckPending = false;
@@ -1880,17 +2030,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 
     case WM_DISPLAYCHANGE: {
-        // 插拔显示器 / 改分辨率 / 全屏独占程序切显示模式都会走到这里。
-        ApplyAppearance();
-        if (g_wallPath.empty() || g_wallN == 0) return 0;
-
-        // 屏数没变：只挪窗口，播放器不动 —— 否则视频会跳回第 0 帧
-        if (RelayoutOverlays()) {
-            Log("msg: displaychange -> relayout only (playback untouched)");
-            return 0;
-        }
-        Log("msg: displaychange -> rebuild wallpaper");
-        StartWallpaper(g_wallPath);
+        // 插拔显示器 / 改分辨率 / 唤醒时显示驱动重建 / 全屏独占程序切显示模式都会走到这里。
+        // 这些时候事件经常连发好几次，而且显卡/DWM 还没稳，绝不能在消息里同步动播放器：
+        // 只排一个延迟处理，连发会被同一个定时器合并成一次。
+        g_watchQuietUntil = GetTickCount() + 4000;
+        SetTimer(hwnd, 3, 900, nullptr);
+        Log("msg: displaychange -> queued");
         return 0;
     }
 
@@ -1909,18 +2054,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             wParam == WTS_REMOTE_CONNECT) {
             Log("session: unlock/connect -> reapply");
             ApplyAppearance();
+            g_watchQuietUntil = GetTickCount() + 3000;
+            g_uiQuietUntil    = GetTickCount() + 1500;
         }
         return 0;
     }
 
     case WM_POWERBROADCAST: {
-        // 睡眠/休眠唤醒后任务栏会重绘，透明常常丢掉
-        if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND ||
-            wParam == PBT_APMRESUMECRITICAL) {
-            Log("power: resumed -> reapply");
-            ApplyAppearance();
-            if (!g_wallPath.empty())
-                StartWallpaper(g_wallPath);
+        // 睡眠唤醒：任务栏重绘会把 accent 抹掉，壁纸设备也可能丢。
+        // 但这一瞬间 GPU / DWM / explorer 都还没醒透，同步 Stop+Start 播放器
+        // 可能卡在 Shutdown 里（表现为界面冻住、壁纸定格），而且通知会连发。
+        // 所以这里只排一个延迟处理，2.5 秒后再重贴外观 + 做壁纸自检。
+        if (wParam == PBT_APMSUSPEND) {
+            Log("power: suspend");
+        } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND ||
+                   wParam == PBT_APMRESUMECRITICAL) {
+            Log("power: resumed (wParam=%u) -> settle in 2.5s", static_cast<unsigned>(wParam));
+            g_watchQuietUntil = GetTickCount() + 8000;
+            g_uiQuietUntil    = GetTickCount() + 5000;
+            SetTimer(hwnd, 4, 2500, nullptr);   // 重复通知会重置同一个定时器
         }
         return 0;
     }
@@ -2087,6 +2239,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
                 // 顺便把上次可能残留的播放器关掉。
                 Log("wallpaper: kept, transcoder absent");
                 StopWallpaper();
+            } else if (g_wallRetryable) {
+                // 开机 / 休眠恢复瞬间 explorer、GPU 可能还没就绪，宿主或播放器创建失败。
+                // 这不是文件的问题：保留配置，让巡检定时器退避重试，别把壁纸设置清掉。
+                Log("wallpaper: host/player not ready at startup, keep path and retry");
             } else {
                 Log("wallpaper: saved path unusable, cleared");
                 g_wallPath.clear();
