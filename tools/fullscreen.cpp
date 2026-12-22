@@ -1,6 +1,6 @@
 // 造一个覆盖指定屏幕的无边框全屏窗口，停留 N 毫秒后关闭。
 // 用来验证"全屏程序进出是否会把任务栏透明/动态壁纸冲掉"。
-// 用法: fullscreen.exe [毫秒=2500] [屏幕序号=0]
+// 用法: fullscreen.exe [毫秒=2500] [屏幕序号=0] [popup|max]
 #include <windows.h>
 #include <stdio.h>
 
@@ -43,20 +43,45 @@ int wmain(int argc, wchar_t** argv)
     MONITORINFO mi = { sizeof(mi) };
     GetMonitorInfoW(hm, &mi);
 
-    HWND h = CreateWindowExW(WS_EX_TOPMOST, L"FsProbeWnd", L"fullscreen-probe",
-                             WS_POPUP | WS_VISIBLE,
-                             mi.rcMonitor.left, mi.rcMonitor.top,
-                             mi.rcMonitor.right - mi.rcMonitor.left,
-                             mi.rcMonitor.bottom - mi.rcMonitor.top,
-                             nullptr, nullptr, hInst, nullptr);
-    if (!h) { printf("create failed %lu\n", GetLastError()); return 1; }
+    HWND h = nullptr;
+    bool maxMode = (argc > 3) && _wcsicmp(argv[3], L"max") == 0;
 
-    ShowWindow(h, SW_SHOW);
-    SetForegroundWindow(h);
-    printf("fullscreen up on %ld,%ld %ldx%ld for %d ms\n",
-           mi.rcMonitor.left, mi.rcMonitor.top,
-           mi.rcMonitor.right - mi.rcMonitor.left,
-           mi.rcMonitor.bottom - mi.rcMonitor.top, ms);
+    if (maxMode) {
+        // 普通带标题栏窗口 + 最大化：和用户实际点"最大化"一致，
+        // 只铺满工作区（不盖住任务栏），而不是无边框全屏弹窗。
+        h = CreateWindowExW(WS_EX_APPWINDOW, L"FsProbeWnd", L"maximized-probe",
+                            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                            mi.rcWork.left, mi.rcWork.top,
+                            mi.rcWork.right - mi.rcWork.left,
+                            mi.rcWork.bottom - mi.rcWork.top,
+                            nullptr, nullptr, hInst, nullptr);
+        if (h) {
+            ShowWindow(h, SW_MAXIMIZE);
+            SetForegroundWindow(h);
+            WINDOWPLACEMENT wp = { sizeof(wp) };
+            GetWindowPlacement(h, &wp);
+            printf("%s on %ld,%ld for %d ms (placement=%d, max=%d)\n",
+                   wp.showCmd == SW_SHOWMAXIMIZED ? "MAXIMIZED" : "window",
+                   mi.rcMonitor.left, mi.rcMonitor.top, ms, wp.showCmd,
+                   IsZoomed(h) ? 1 : 0);
+        }
+    } else {
+        h = CreateWindowExW(WS_EX_TOPMOST, L"FsProbeWnd", L"fullscreen-probe",
+                            WS_POPUP | WS_VISIBLE,
+                            mi.rcMonitor.left, mi.rcMonitor.top,
+                            mi.rcMonitor.right - mi.rcMonitor.left,
+                            mi.rcMonitor.bottom - mi.rcMonitor.top,
+                            nullptr, nullptr, hInst, nullptr);
+        if (h) {
+            ShowWindow(h, SW_SHOW);
+            SetForegroundWindow(h);
+            printf("fullscreen up on %ld,%ld %ldx%ld for %d ms\n",
+                   mi.rcMonitor.left, mi.rcMonitor.top,
+                   mi.rcMonitor.right - mi.rcMonitor.left,
+                   mi.rcMonitor.bottom - mi.rcMonitor.top, ms);
+        }
+    }
+    if (!h) { printf("create failed %lu\n", GetLastError()); return 1; }
 
     DWORD t0 = GetTickCount();
     MSG msg;
